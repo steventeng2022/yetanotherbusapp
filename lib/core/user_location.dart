@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 
@@ -41,24 +39,22 @@ class LocationFailure implements Exception {
 /// On web the browser's "prompt" state is reported as
 /// [LocationPermission.denied], and `requestPermission()` itself waits for a
 /// first fix with a one-day timeout. So web skips it and calls
-/// `getCurrentPosition` directly, which triggers the browser prompt. The
-/// plugin's own timeout is not used: `geolocator_web` 4.1.3 hands its
-/// microseconds to the browser as milliseconds. Instead [timeLimit] starts once
-/// the permission is no longer pending (see [_boundWebFix]), so a user still
-/// reading the prompt is never timed out but a granted-yet-failed fix is
-/// bounded. Browsers that cannot report the permission state (no Permissions
-/// API) get the longer [unknownPermissionLimit] instead, since the answer can't
-/// be observed. A refused prompt reports the permission state the browser
-/// settled on, so a blocked site is `deniedForever` and a dismissed prompt is
-/// retryable.
+/// `getCurrentPosition` directly, which triggers the browser prompt, and bounds
+/// it with the browser's own position timeout ([webBrowserTimeout]). The
+/// Geolocation spec excludes the time spent waiting for the user's permission
+/// answer from that timeout, so one mechanism covers every state: a pending
+/// prompt is never cut off, a granted-but-stalled fix ends after [timeLimit],
+/// and browsers that cannot report the permission state (no Permissions API)
+/// behave the same way. Only when the site is already known to be granted is a
+/// Dart backstop ([webBackstopSlack] past [timeLimit]) added, in case a browser
+/// does not honour the option. A refused prompt reports the permission state
+/// the browser settled on, so a blocked site is `deniedForever` and a dismissed
+/// prompt is retryable.
 Future<Position> resolveUserPosition({
   Duration timeLimit = const Duration(seconds: 6),
   LocationAccuracy accuracy = LocationAccuracy.medium,
   @visibleForTesting bool? webOverride,
-  @visibleForTesting
-  Duration permissionPollInterval = const Duration(milliseconds: 250),
-  @visibleForTesting
-  Duration unknownPermissionLimit = const Duration(seconds: 90),
+  @visibleForTesting Duration webBackstopSlack = const Duration(seconds: 5),
 }) async {
   final isWeb = webOverride ?? kIsWeb;
   if (!await Geolocator.isLocationServiceEnabled()) {
@@ -89,15 +85,17 @@ Future<Position> resolveUserPosition({
 
   try {
     if (isWeb) {
-      return await _boundWebFix(
-        Geolocator.getCurrentPosition(
-          locationSettings: LocationSettings(accuracy: accuracy),
+      final fix = Geolocator.getCurrentPosition(
+        locationSettings: LocationSettings(
+          accuracy: accuracy,
+          timeLimit: webBrowserTimeout(timeLimit),
         ),
-        timeLimit,
-        permission: permission,
-        pollInterval: permissionPollInterval,
-        unknownLimit: unknownPermissionLimit,
       );
+      final granted =
+          permission == LocationPermission.whileInUse ||
+          permission == LocationPermission.always;
+      // Never a Dart timeout while the prompt may be pending or unreadable.
+      return await (granted ? fix.timeout(timeLimit + webBackstopSlack) : fix);
     }
     return await Geolocator.getCurrentPosition(
       locationSettings: LocationSettings(
@@ -124,75 +122,15 @@ Future<Position> resolveUserPosition({
   }
 }
 
-/// Waits for [fix], failing with a [TimeoutException] once it has been
-/// outstanding too long. While the permission prompt is pending nothing times
-/// out:
+/// The `timeLimit` to hand `geolocator_web` so the browser enforces [limit].
 ///
-/// * granted ([LocationPermission.whileInUse]/[LocationPermission.always]):
-///   [limit] starts now;
-/// * `denied` (the browser's "prompt"): [permission] is polled and [limit]
-///   starts when it becomes granted;
-/// * anything else, i.e. `unableToDetermine` on browsers without the
-///   Permissions API (Safari 15): the answer can't be observed, so [limit]
-///   can't be anchored to it. Wait up to the much longer [unknownLimit] so a
-///   slow answer still works but a request can't hang for the plugin's day.
-Future<Position> _boundWebFix(
-  Future<Position> fix,
-  Duration limit, {
-  required LocationPermission permission,
-  required Duration pollInterval,
-  required Duration unknownLimit,
-}) {
-  final done = Completer<Position>();
-  Timer? deadline;
-  Timer? poll;
-  var closed = false;
-
-  void startDeadline(Duration after) {
-    // An in-flight permission poll can finish after the request already did.
-    if (closed) return;
-    deadline ??= Timer(after, () {
-      if (!done.isCompleted) {
-        done.completeError(TimeoutException('No position fix', after));
-      }
-    });
-  }
-
-  bool granted(LocationPermission value) =>
-      value == LocationPermission.whileInUse ||
-      value == LocationPermission.always;
-
-  void finish() {
-    closed = true;
-    deadline?.cancel();
-    poll?.cancel();
-  }
-
-  if (granted(permission)) {
-    startDeadline(limit);
-  } else if (permission == LocationPermission.denied) {
-    poll = Timer.periodic(pollInterval, (_) async {
-      try {
-        if (granted(await Geolocator.checkPermission())) {
-          poll?.cancel();
-          startDeadline(limit);
-        }
-      } catch (_) {}
-    });
-  } else {
-    startDeadline(unknownLimit);
-  }
-
-  fix.then(
-    (position) {
-      if (!done.isCompleted) done.complete(position);
-    },
-    onError: (Object error, StackTrace stackTrace) {
-      if (!done.isCompleted) done.completeError(error, stackTrace);
-    },
-  );
-  return done.future.whenComplete(finish);
-}
+/// `geolocator_web` 4.1.3 passes `timeLimit.inMicroseconds` straight to the
+/// browser's `PositionOptions.timeout`, which is in milliseconds. Feeding it
+/// microseconds equal to the wanted milliseconds makes the browser see [limit].
+/// `test/user_location_test.dart` pins the plugin version this relies on.
+@visibleForTesting
+Duration webBrowserTimeout(Duration limit) =>
+    Duration(microseconds: limit.inMilliseconds);
 
 /// A station plus how far the user is from it.
 class NearestRailStation {

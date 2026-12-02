@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:geolocator/geolocator.dart';
@@ -47,8 +48,14 @@ class _DeniedPosition extends _HangingCurrentPosition {
 /// Browser first visit: permission reads as `denied` (prompt) and
 /// `requestPermission()` would block on a fix, so it must not be called.
 class _WebPrompt extends _HangingCurrentPosition {
-  _WebPrompt(this.result, {this.afterwards = LocationPermission.denied})
-    : super(null);
+  _WebPrompt(
+    this.result, {
+    this.afterwards = LocationPermission.denied,
+    this.before = LocationPermission.denied,
+  }) : super(null);
+
+  /// What `checkPermission()` reports while the prompt is unanswered.
+  final LocationPermission before;
 
   final Future<Position> Function() result;
 
@@ -59,7 +66,7 @@ class _WebPrompt extends _HangingCurrentPosition {
 
   @override
   Future<LocationPermission> checkPermission() async =>
-      answered ? afterwards : LocationPermission.denied;
+      answered ? afterwards : before;
 
   @override
   Future<LocationPermission> requestPermission() =>
@@ -70,16 +77,6 @@ class _WebPrompt extends _HangingCurrentPosition {
     settings = locationSettings;
     return result();
   }
-}
-
-/// A browser without `navigator.permissions` (Safari 15): the state can't be
-/// read, so the plugin reports `unableToDetermine`.
-class _WebUnknown extends _WebPrompt {
-  _WebUnknown(super.result);
-
-  @override
-  Future<LocationPermission> checkPermission() async =>
-      LocationPermission.unableToDetermine;
 }
 
 Position _position() => Position(
@@ -180,9 +177,7 @@ void main() {
   );
 
   group('web first visit', () {
-    const poll = Duration(milliseconds: 5);
-
-    test('asks the browser directly and skips the plugin timeout', () async {
+    test('asks the browser directly with a unit-corrected timeout', () async {
       final original = GeolocatorPlatform.instance;
       final fix = _position();
       final platform = _WebPrompt(() async => fix);
@@ -191,120 +186,93 @@ void main() {
 
       final position = await resolveUserPosition(
         webOverride: true,
-        permissionPollInterval: poll,
+        timeLimit: const Duration(seconds: 6),
       );
 
       expect(position, same(fix));
-      // geolocator_web 4.1.3 treats this as microseconds-as-milliseconds.
-      expect(platform.settings?.timeLimit, isNull);
+      // geolocator_web 4.1.3 forwards `inMicroseconds` as browser milliseconds,
+      // so 6000 microseconds is the 6000 ms the browser must enforce.
+      expect(platform.settings?.timeLimit?.inMicroseconds, 6000);
     });
 
-    test('a pending prompt is never timed out', () async {
-      final original = GeolocatorPlatform.instance;
-      final fix = Completer<Position>();
-      final platform = _WebPrompt(() => fix.future);
-      GeolocatorPlatform.instance = platform;
-      addTearDown(() => GeolocatorPlatform.instance = original);
-
-      var settled = false;
-      final result = resolveUserPosition(
-        webOverride: true,
-        timeLimit: const Duration(milliseconds: 20),
-        permissionPollInterval: poll,
-      ).whenComplete(() => settled = true);
-      await Future<void>.delayed(const Duration(milliseconds: 120));
-      expect(settled, isFalse, reason: 'user is still reading the prompt');
-
-      fix.complete(_position());
-      await result;
-    });
-
-    test('the limit starts when the prompt is answered, not before', () async {
-      final original = GeolocatorPlatform.instance;
-      final platform = _WebPrompt(
-        () => Completer<Position>().future,
-        afterwards: LocationPermission.whileInUse,
+    test('the adapter is only valid for the pinned plugin version', () {
+      final lock = File('pubspec.lock').readAsStringSync();
+      final match = RegExp(
+        r'geolocator_web:\n(?:.*\n)*?\s+version: "([^"]+)"',
+      ).firstMatch(lock);
+      expect(
+        match?.group(1),
+        '4.1.3',
+        reason:
+            'geolocator_web changed: re-check how it converts timeLimit for '
+            'the browser, then update webBrowserTimeout and this pin.',
       );
-      GeolocatorPlatform.instance = platform;
+    });
+
+    for (final (name, state) in [
+      ('a pending prompt', LocationPermission.denied),
+      ('an unreadable permission state', LocationPermission.unableToDetermine),
+    ]) {
+      test('$name is never timed out on the Dart side', () async {
+        final original = GeolocatorPlatform.instance;
+        final fix = Completer<Position>();
+        GeolocatorPlatform.instance = _WebPrompt(
+          () => fix.future,
+          before: state,
+        );
+        addTearDown(() => GeolocatorPlatform.instance = original);
+
+        var settled = false;
+        final result = resolveUserPosition(
+          webOverride: true,
+          timeLimit: const Duration(milliseconds: 20),
+          webBackstopSlack: const Duration(milliseconds: 20),
+        ).whenComplete(() => settled = true);
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        expect(settled, isFalse, reason: 'the user may still be answering');
+
+        fix.complete(_position());
+        expect(await result, isA<Position>());
+      });
+    }
+
+    test('an already-granted stalled fix ends shortly after the limit', () async {
+      final original = GeolocatorPlatform.instance;
+      GeolocatorPlatform.instance = _HangingCurrentPosition(null);
       addTearDown(() => GeolocatorPlatform.instance = original);
 
-      const limit = Duration(milliseconds: 60);
       final clock = Stopwatch()..start();
-      final result = resolveUserPosition(
-        webOverride: true,
-        timeLimit: limit,
-        permissionPollInterval: poll,
+      await expectLater(
+        resolveUserPosition(
+          webOverride: true,
+          timeLimit: const Duration(milliseconds: 20),
+          webBackstopSlack: const Duration(milliseconds: 20),
+        ),
+        throwsA(
+          isA<LocationFailure>().having(
+            (f) => f.permissionDenied,
+            'permissionDenied',
+            false,
+          ),
+        ),
       );
-      // The user takes much longer than the limit to answer the prompt.
-      await Future<void>.delayed(const Duration(milliseconds: 200));
-      final answeredAt = clock.elapsed;
-      platform.answered = true;
+      expect(clock.elapsed, lessThan(const Duration(seconds: 2)));
+    });
+
+    test('a browser timeout is a failed fix, not a permission refusal', () async {
+      final original = GeolocatorPlatform.instance;
+      GeolocatorPlatform.instance = _WebPrompt(
+        () => throw TimeoutException('no fix'),
+      );
+      addTearDown(() => GeolocatorPlatform.instance = original);
 
       await expectLater(
-        result,
+        resolveUserPosition(webOverride: true),
         throwsA(
           isA<LocationFailure>()
               .having((f) => f.permissionDenied, 'permissionDenied', false)
               .having((f) => f.message, 'message', '目前無法取得定位，請稍後再試。'),
         ),
-      );
-      // Anchored to the answer (200ms in), not the start; tolerate timer slack.
-      expect(
-        clock.elapsed - answeredAt,
-        greaterThanOrEqualTo(limit - const Duration(milliseconds: 10)),
-      );
-    });
-
-    group('without the Permissions API (unknown state)', () {
-      test('a slow answer is not cut off at the normal limit', () async {
-        final original = GeolocatorPlatform.instance;
-        final fix = Completer<Position>();
-        GeolocatorPlatform.instance = _WebUnknown(() => fix.future);
-        addTearDown(() => GeolocatorPlatform.instance = original);
-
-        final result = resolveUserPosition(
-          webOverride: true,
-          timeLimit: const Duration(milliseconds: 20),
-          unknownPermissionLimit: const Duration(seconds: 5),
-          permissionPollInterval: poll,
-        );
-        await Future<void>.delayed(const Duration(milliseconds: 150));
-        fix.complete(_position());
-
-        expect(await result, isA<Position>());
-      });
-
-      test('a request that never resolves still ends', () async {
-        final original = GeolocatorPlatform.instance;
-        GeolocatorPlatform.instance = _WebUnknown(
-          () => Completer<Position>().future,
-        );
-        addTearDown(() => GeolocatorPlatform.instance = original);
-
-        await expectLater(
-          resolveUserPosition(
-            webOverride: true,
-            timeLimit: const Duration(milliseconds: 20),
-            unknownPermissionLimit: const Duration(milliseconds: 100),
-            permissionPollInterval: poll,
-          ),
-          throwsA(isA<LocationFailure>()),
-        );
-      });
-    });
-
-    test('an already-granted site keeps the time limit', () async {
-      final original = GeolocatorPlatform.instance;
-      GeolocatorPlatform.instance = _HangingCurrentPosition(null);
-      addTearDown(() => GeolocatorPlatform.instance = original);
-
-      await expectLater(
-        resolveUserPosition(
-          webOverride: true,
-          timeLimit: const Duration(milliseconds: 20),
-          permissionPollInterval: poll,
-        ),
-        throwsA(isA<LocationFailure>()),
       );
     });
 
@@ -323,7 +291,7 @@ void main() {
         addTearDown(() => GeolocatorPlatform.instance = original);
 
         await expectLater(
-          resolveUserPosition(webOverride: true, permissionPollInterval: poll),
+          resolveUserPosition(webOverride: true),
           throwsA(
             isA<LocationFailure>()
                 .having((f) => f.permissionDenied, 'permissionDenied', true)
